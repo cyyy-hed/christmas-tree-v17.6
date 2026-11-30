@@ -45,6 +45,20 @@
     filter: drop-shadow(0 0 12px rgba(255, 198, 112, .58)) drop-shadow(0 0 30px rgba(255, 168, 62, .30));
     opacity: 1;
   }
+  #caption .for {
+    margin-top: .46em; padding-left: .20em;
+    font-family: "Snell Roundhand", "Apple Chancery", "Segoe Script", "Brush Script MT", cursive;
+    font-size: clamp(11px, 1.02vw, 16px);
+    line-height: 1.3;
+    letter-spacing: .24em;
+    background: linear-gradient(100deg, #ffd8ec 0%, #ffeecd 55%, #ffdd8f 100%);
+    -webkit-background-clip: text; background-clip: text;
+    color: transparent;
+    filter: drop-shadow(0 0 10px rgba(255, 190, 220, .34));
+    opacity: 0; transform: translateY(5px);
+    transition: opacity 1.1s ease .95s, transform 1.1s ease .95s;
+  }
+  #caption.on .for { opacity: .95; transform: none; }
 
   #hud {
     position: fixed; left: 18px; bottom: 16px;
@@ -82,13 +96,14 @@
     #caption { top: 11.5%; }
     #caption .greeting { font-size: clamp(24px, 9vw, 46px); }
     #caption .name { font-size: clamp(17px, 5.8vw, 30px); margin-top: .34em; }
+    #caption .for { font-size: clamp(10px, 2.9vw, 14px); margin-top: .50em; }
     #hud { font-size: 10px; }
   }
 </style>
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="caption"><div class="greeting">Merry Christmas</div><div class="name">王圣慈</div></div>
+<div id="caption"><div class="greeting">Merry Christmas</div><div class="name">王圣慈</div><div class="for">for you</div></div>
 <div id="hud"><b>拖动</b> 旋转 · <b>滚轮</b> 缩放 · <b>空格</b> 自动旋转 · <b>+/-</b> 亮度 · <b>S</b> 截图 · <b>R</b> 复位</div>
 <div id="loader"><div><div class="spinner"></div><div>正在编织星光…</div></div></div>
 <div id="err"></div>

@@ -31,9 +31,14 @@
     margin-top: .30em; padding-left: .34em;
     font-family: "Songti SC", "STSong", "Liberation Serif", "Noto Serif SC", "Source Han Serif SC", serif;
     font-weight: 500;
-    font-size: clamp(16px, 1.72vw, 27px);
+    font-style: italic;
+    font-synthesis: style;
+    font-size: clamp(20px, 2.35vw, 38px);
     line-height: 1.2;
-    letter-spacing: .32em;
+    letter-spacing: .30em;
+    transform: skewX(-9deg);
+    transform-origin: left center;
+    display: inline-block;
     background: linear-gradient(100deg, #ffeccc 0%, #ffd9ec 52%, #f2bfe0 100%);
     -webkit-background-clip: text; background-clip: text;
     color: transparent;
@@ -76,7 +81,7 @@
   @media (max-width: 720px) {
     #caption { top: 11.5%; }
     #caption .greeting { font-size: clamp(24px, 9vw, 46px); }
-    #caption .name { font-size: clamp(14px, 4.4vw, 22px); margin-top: .34em; }
+    #caption .name { font-size: clamp(17px, 5.8vw, 30px); margin-top: .34em; }
     #hud { font-size: 10px; }
   }
 </style>

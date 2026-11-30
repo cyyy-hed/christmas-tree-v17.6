@@ -14,16 +14,32 @@
   #caption {
     position: fixed; left: 7.1%; top: 15.2%;
     pointer-events: none; user-select: none;
+    opacity: 0; transition: opacity 1.2s ease .2s;
+  }
+  #caption.on { opacity: 1; }
+  #caption .greeting {
     font-family: "Snell Roundhand", "Apple Chancery", "Segoe Script", "Brush Script MT", cursive;
     font-size: clamp(24px, 3.9vw, 66px);
     line-height: 1.1;
+    white-space: nowrap;
     background: linear-gradient(100deg, #fdf3ff 0%, #f6d8ef 45%, #ffd7ea 100%);
     -webkit-background-clip: text; background-clip: text;
     color: transparent;
     filter: drop-shadow(0 0 14px rgba(255, 196, 238, .38));
-    opacity: 0; transition: opacity 1.2s ease .2s;
   }
-  #caption.on { opacity: 1; }
+  #caption .name {
+    margin-top: .30em; padding-left: .34em;
+    font-family: "Songti SC", "STSong", "Liberation Serif", "Noto Serif SC", "Source Han Serif SC", serif;
+    font-weight: 500;
+    font-size: clamp(16px, 1.72vw, 27px);
+    line-height: 1.2;
+    letter-spacing: .32em;
+    background: linear-gradient(100deg, #ffeccc 0%, #ffd9ec 52%, #f2bfe0 100%);
+    -webkit-background-clip: text; background-clip: text;
+    color: transparent;
+    filter: drop-shadow(0 0 14px rgba(255, 214, 160, .48));
+    opacity: 1;
+  }
 
   #hud {
     position: fixed; left: 18px; bottom: 16px;
@@ -58,14 +74,16 @@
     max-height: 40vh; overflow: auto;
   }
   @media (max-width: 720px) {
-    #caption { top: 11.5%; font-size: clamp(24px, 9vw, 46px); }
+    #caption { top: 11.5%; }
+    #caption .greeting { font-size: clamp(24px, 9vw, 46px); }
+    #caption .name { font-size: clamp(14px, 4.4vw, 22px); margin-top: .34em; }
     #hud { font-size: 10px; }
   }
 </style>
 </head>
 <body>
 <canvas id="gl"></canvas>
-<div id="caption">Merry Christmas</div>
+<div id="caption"><div class="greeting">Merry Christmas</div><div class="name">王圣慈</div></div>
 <div id="hud"><b>拖动</b> 旋转 · <b>滚轮</b> 缩放 · <b>空格</b> 自动旋转 · <b>+/-</b> 亮度 · <b>S</b> 截图 · <b>R</b> 复位</div>
 <div id="loader"><div><div class="spinner"></div><div>正在编织星光…</div></div></div>
 <div id="err"></div>

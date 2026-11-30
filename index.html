@@ -1,0 +1,1236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pink &amp; Gold Galaxy Christmas Tree · v17.6</title>
+<meta name="description" content="Interactive 3D pink &amp; gold particle Christmas tree — ribbon of pearl-pink stardust, a gold galaxy and a five-point star. WebGL port of christmas-tree-v17.6.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎄</text></svg>">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; }
+
+  #caption {
+    position: fixed; left: 7.1%; top: 15.2%;
+    pointer-events: none; user-select: none;
+    font-family: "Snell Roundhand", "Apple Chancery", "Segoe Script", "Brush Script MT", cursive;
+    font-size: clamp(24px, 3.9vw, 66px);
+    line-height: 1.1;
+    background: linear-gradient(100deg, #fdf3ff 0%, #f6d8ef 45%, #ffd7ea 100%);
+    -webkit-background-clip: text; background-clip: text;
+    color: transparent;
+    filter: drop-shadow(0 0 14px rgba(255, 196, 238, .38));
+    opacity: 0; transition: opacity 1.2s ease .2s;
+  }
+  #caption.on { opacity: 1; }
+
+  #hud {
+    position: fixed; left: 18px; bottom: 16px;
+    font: 11px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: .06em; color: rgba(255, 226, 245, .34);
+    pointer-events: none; user-select: none;
+    opacity: 0; transition: opacity .8s ease;
+  }
+  #hud.on { opacity: 1; }
+  #hud b { color: rgba(255, 214, 160, .55); font-weight: 400; }
+
+  #loader {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    background: #000; color: #f3dcea; z-index: 10;
+    font: 13px/1.9 -apple-system, "PingFang SC", sans-serif; letter-spacing: .2em;
+    transition: opacity .8s ease;
+  }
+  #loader.hide { opacity: 0; pointer-events: none; }
+  .spinner {
+    width: 34px; height: 34px; margin: 0 auto 18px; border-radius: 50%;
+    border: 1px solid rgba(255, 205, 240, .18);
+    border-top-color: rgba(255, 205, 240, .75);
+    animation: spin 1.1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #err {
+    position: fixed; left: 16px; right: 16px; bottom: 16px; z-index: 20;
+    display: none; padding: 12px 14px; border-radius: 10px;
+    background: rgba(60, 8, 20, .88); color: #ffd9e4;
+    font: 12px/1.6 ui-monospace, Menlo, monospace; white-space: pre-wrap;
+    max-height: 40vh; overflow: auto;
+  }
+  @media (max-width: 720px) {
+    #caption { top: 11.5%; font-size: clamp(24px, 9vw, 46px); }
+    #hud { font-size: 10px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="caption">Merry Christmas</div>
+<div id="hud"><b>拖动</b> 旋转 · <b>滚轮</b> 缩放 · <b>空格</b> 自动旋转 · <b>+/-</b> 亮度 · <b>S</b> 截图 · <b>R</b> 复位</div>
+<div id="loader"><div><div class="spinner"></div><div>正在编织星光…</div></div></div>
+<div id="err"></div>
+
+<script>
+(() => {
+'use strict';
+
+const errBox = document.getElementById('err');
+const fail = (msg) => {
+  errBox.style.display = 'block';
+  errBox.textContent = '出错：' + msg;
+  console.error(msg);
+};
+window.addEventListener('error', (e) => fail(e.message || String(e.error)));
+window.addEventListener('unhandledrejection', (e) => fail(String(e.reason)));
+
+// ============================================================================
+//  常量（与原 Python 版本一致）
+// ============================================================================
+const TREE_HEIGHT = 9.35;
+const RIBBON_BOTTOM = 0.88, RIBBON_TOP = 9.50;
+const RIBBON_RADIUS = 3.72, RIBBON_TURNS = 4.85;
+const DEFAULT_EXPOSURE = 0.90;
+const DEFAULT_BLOOM = 0.52;
+const BLOOM_THRESHOLD = 0.57;
+
+const MOBILE = window.innerWidth < 820;
+const q = MOBILE ? 0.54 : 1.0;
+
+// ============================================================================
+//  随机数（确定性，只为还原构图的分布，无需与 numpy 逐位相同）
+// ============================================================================
+function makeRNG(seed) {
+  let s = seed >>> 0;
+  const next = () => {
+    s = (s + 0x6D2B79F5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  let spare = null;
+  const rng = {
+    next,
+    uni: (a, b) => a + (b - a) * next(),
+    normal(mean = 0, sd = 1) {
+      if (spare !== null) { const v = spare; spare = null; return mean + sd * v; }
+      let u = 0, v = 0;
+      while (u === 0) u = next();
+      while (v === 0) v = next();
+      const mag = Math.sqrt(-2 * Math.log(u));
+      const z0 = mag * Math.cos(2 * Math.PI * v);
+      spare = mag * Math.sin(2 * Math.PI * v);
+      return mean + sd * z0;
+    },
+    exponential(mean = 1) { return -mean * Math.log(1 - next()); },
+    // Marsaglia–Tsang
+    gamma(shape) {
+      if (shape < 1) return rng.gamma(shape + 1) * Math.pow(next(), 1 / shape);
+      const d = shape - 1 / 3, c = 1 / Math.sqrt(9 * d);
+      for (;;) {
+        let x, v;
+        do { x = rng.normal(); v = 1 + c * x; } while (v <= 0);
+        v = v * v * v;
+        const u = next();
+        if (u < 1 - 0.0331 * x * x * x * x) return d * v;
+        if (Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) return d * v;
+      }
+    },
+    beta(a, b) {
+      const g1 = rng.gamma(a), g2 = rng.gamma(b);
+      return g1 / (g1 + g2);
+    },
+    choice(weights) {
+      let sum = 0;
+      for (let i = 0; i < weights.length; i++) sum += weights[i];
+      let r = next() * sum;
+      for (let i = 0; i < weights.length; i++) {
+        r -= weights[i];
+        if (r <= 0) return i;
+      }
+      return weights.length - 1;
+    }
+  };
+  return rng;
+}
+
+// ============================================================================
+//  几何：丝带螺旋
+// ============================================================================
+function helixPath(t, phase = 0) {
+  const rem = Math.max(1 - t, 0);
+  const r = RIBBON_RADIUS * Math.pow(rem, 0.90);
+  const a = 2 * Math.PI * RIBBON_TURNS * t + 0.35 + phase;
+  const z = RIBBON_BOTTOM + (RIBBON_TOP - RIBBON_BOTTOM) * t;
+  return { r, a, z };
+}
+
+function ribbonWidth(t) {
+  const rem = Math.max(1 - t, 0);
+  const w = (0.32 + 0.095 * Math.pow(Math.sin(t * 2 * Math.PI * 2.4 + 0.6), 2)) * Math.sqrt(rem);
+  return Math.min(w, 0.72 * (RIBBON_TOP - RIBBON_BOTTOM) / 0.90 * rem);
+}
+
+function helixSlope(t) {
+  return -0.90 * RIBBON_RADIUS / (RIBBON_TOP - RIBBON_BOTTOM) * Math.pow(Math.max(1 - t, 1e-4), -0.10);
+}
+
+function crownTint(c, t) {
+  let f = Math.min(Math.max((t - 0.78) / 0.17, 0), 1);
+  f = f * f * (3 - 2 * f);
+  return [c[0] * (1 + f * 0.18), c[1] * (1 - f * 0.035), c[2] * (1 - f * 0.62)];
+}
+
+// 按弧长采样的反函数
+function makeHelixSampler(start, end) {
+  const N = 4097;
+  const ts = new Float64Array(N), cum = new Float64Array(N);
+  let px = 0, py = 0, pz = 0;
+  for (let i = 0; i < N; i++) {
+    const t = start + (end - start) * i / (N - 1);
+    const { r, a, z } = helixPath(t);
+    const x = r * Math.cos(a), y = r * Math.sin(a);
+    ts[i] = t;
+    cum[i] = (i === 0) ? 0 : cum[i - 1] + Math.hypot(x - px, y - py, z - pz);
+    px = x; py = y; pz = z;
+  }
+  return (u) => {
+    const v = u * cum[N - 1];
+    let lo = 0, hi = N - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid] <= v) lo = mid; else hi = mid;
+    }
+    const f = (v - cum[lo]) / Math.max(cum[hi] - cum[lo], 1e-9);
+    return ts[lo] + (ts[hi] - ts[lo]) * f;
+  };
+}
+
+// ============================================================================
+//  场景构建（对应 build_scene）
+// ============================================================================
+const COUNTS = [
+  84000, 65000, 30000, 5000, 952, 59000, 21000, 24000, 2100, 31000, 650, 150, 130, 1,
+  12500, 2600, 65, 11000, 15000, 5000, 1040, 5000
+].map(n => Math.round(n * q));
+const TOTAL = COUNTS.reduce((a, b) => a + b, 0);
+
+function buildScene() {
+  const data = new Float32Array(TOTAL * 10);
+  let ptr = 0;
+  const rng = makeRNG(2026);
+  const extra = makeRNG(2026820);
+
+  const put = (x, y, z, r, g, b, size, kind, speed = 0, phase = rng.next() * Math.PI * 2) => {
+    data[ptr] = x; data[ptr + 1] = y; data[ptr + 2] = z;
+    data[ptr + 3] = r; data[ptr + 4] = g; data[ptr + 5] = b;
+    data[ptr + 6] = size;
+    data[ptr + 7] = phase;
+    data[ptr + 8] = kind;
+    data[ptr + 9] = speed;
+    ptr += 10;
+  };
+
+  const PAL = {
+    ringGold: [[2.25, 1.78, .93], [1.62, 1.26, .63], [2.55, 2.14, 1.30]],
+    ringPink: [[2.14, 1.28, 1.75], [1.72, .96, 1.49]],
+    disk: [[1.48, 1.17, .62], [1.90, 1.49, .82], [1.65, .91, 1.38]],
+    arm: [[2.1, 1.68, .85], [2.55, 2.08, 1.16]],
+    armPink: [[2.15, 1.17, 1.69], [1.85, 1.13, 1.63]],
+    flare: [[3.65, 2.95, 1.65], [3.45, 2.72, 1.15], [3.65, 2.12, 2.83]],
+    fountain: [[2.95, 2.06, .95], [3.2, 2.5, 1.3], [2.5, 1.5, .62]],
+    silk: [[2.65, 2.30, 2.48], [2.40, 1.88, 2.17], [2.15, 1.27, 1.69], [2.80, 2.58, 2.69]],
+    thread: [[3.05, 2.86, 2.96], [2.80, 2.46, 2.69], [3.2, 2.8, 2.96]],
+    train: [[1.65, .76, 1.29], [1.80, .98, 1.44], [1.25, .77, 1.4]],
+    crown: [[3.35, 2.73, 1.25], [3.55, 2.86, 1.42]],
+    volume: [[1.6, .85, 1.38], [1.9, 1.04, 1.55], [1.12, .78, 1.32]],
+    pearl: [[3.1, 2.72, 2.97], [3.45, 3.14, 3.27], [3.2, 2.13, 2.77], [3.2, 2.63, 1.6]],
+    bigPearl: [[3.7, 3.2, 3.5], [3.9, 2.92, 1.6], [3.8, 2.3, 3.0]],
+    flareGold: [[3.2, 2.61, 1.48], [3.5, 2.78, 1.4], [3.5, 1.92, 2.8]],
+    snowA: [[1.9, 1.52, .85], [2.30, 1.97, 1.28], [2.2, 1.25, 1.85]],
+    snowB: [[2.65, 2.20, 1.3], [2.95, 2.66, 1.95], [2.80, 1.75, 2.40]],
+    flake: [[.50, .40, .19], [.44, .34, .20], [.47, .23, .37]],
+    grainMid: [[3.40, 2.65, 1.45], [3.55, 3.00, 1.85], [3.40, 1.80, 2.70]],
+    fillOuter: [[1.85, 1.46, .78], [2.0, 1.64, 1.0], [1.95, 1.08, 1.62]],
+    starsX: [[2.20, 1.80, 1.14], [2.60, 2.30, 1.62], [2.40, 1.50, 2.10]],
+    snowBX: [[2.80, 2.35, 1.45], [3.05, 2.75, 2.05], [2.95, 1.90, 2.55]],
+    haze: [[2.80, 2.20, 1.28], [2.85, 2.45, 1.65], [2.65, 1.50, 2.20]]
+  };
+
+  const pick = (r, palette, weights) => {
+    const idx = weights ? r.choice(weights) : Math.floor(r.next() * palette.length);
+    const j = r.uni(0.85, 1.15);
+    const c = palette[idx];
+    return [c[0] * j, c[1] * j, c[2] * j];
+  };
+
+  const samplers = {
+    full: makeHelixSampler(0, 1),
+    train: makeHelixSampler(0, 0.94),
+    crown: makeHelixSampler(0.81, 1)
+  };
+
+  // ---- 1. 破碎的银河环 -------------------------------------------------------
+  {
+    const rings = [2.0, 2.7, 3.5, 4.4, 5.4, 6.5, 7.7, 9.0, 10.4, 11.9, 13.5, 15.3];
+    const w = rings.map(v => Math.pow(v, 0.8));
+    for (let i = 0; i < COUNTS[0]; i++) {
+      const rid = rng.choice(w);
+      const base = rings[rid];
+      const a = rng.uni(0, 2 * Math.PI);
+      let r = base + 0.075 * Math.sin(3 * a + base * 0.8) + 0.04 * Math.sin(7 * a - base);
+      r += rng.normal(0, 0.10 + 0.007 * base);
+      let col = pick(rng, (rid % 4) === 2 ? PAL.ringPink : PAL.ringGold,
+                     (rid % 4) === 2 ? null : [0.42, 0.30, 0.28]);
+      const broken = 0.30 + 0.70 * Math.pow(0.5 + 0.5 * Math.sin(a * 3 + base * 0.76), 0.65);
+      const inner = Math.min(Math.max((base - 1.0) / 4.3, 0.18), 1.0);
+      const f = broken * inner * rng.uni(0.40, 1.10);
+      put(r * Math.cos(a), r * Math.sin(a), rng.normal(0.02, 0.035),
+          col[0] * f, col[1] * f, col[2] * f, rng.uni(0.050, 0.104), 0);
+    }
+  }
+
+  // ---- 2. 铺满圆盘的小颗粒 ---------------------------------------------------
+  for (let i = 0; i < COUNTS[1]; i++) {
+    const r = Math.sqrt(rng.uni(2.0 * 2.0, 16.6 * 16.6));
+    const a = rng.uni(0, 2 * Math.PI);
+    const col = pick(rng, PAL.disk, [0.40, 0.33, 0.27]);
+    const f = rng.uni(0.16, 0.62);
+    put(r * Math.cos(a), r * Math.sin(a), rng.normal(0.01, 0.05),
+        col[0] * f, col[1] * f, col[2] * f, rng.uni(0.044, 0.096), 0);
+  }
+
+  // ---- 3. 旋臂 --------------------------------------------------------------
+  for (let i = 0; i < COUNTS[2]; i++) {
+    const arm = Math.floor(rng.next() * 4);
+    const r = rng.uni(2.5, 16);
+    const a = arm * Math.PI / 2 + r * 0.33 + rng.normal(0, 0.10);
+    let col = pick(rng, PAL.arm, null);
+    if (arm === 1) col = pick(rng, PAL.armPink, null);
+    const f = rng.uni(0.18, 0.68);
+    put(r * Math.cos(a), r * Math.sin(a), rng.normal(0.04, 0.035),
+        col[0] * f, col[1] * f, col[2] * f, rng.uni(0.050, 0.102), 0);
+  }
+
+  // ---- 4. 大颗星芒 -----------------------------------------------------------
+  for (let i = 0; i < COUNTS[3]; i++) {
+    const r = Math.sqrt(rng.uni(2.5 * 2.5, 16.0 * 16.0));
+    const a = rng.uni(0, 2 * Math.PI);
+    const col = pick(rng, PAL.flare, [0.45, 0.29, 0.26]);
+    put(r * Math.cos(a), r * Math.sin(a), rng.uni(0.03, 0.12),
+        col[0], col[1], col[2], rng.uni(0.09425, 0.21025), 7);
+  }
+
+  // ---- 5. 树下的小暖泉 -------------------------------------------------------
+  for (let i = 0; i < COUNTS[4] - 2; i++) {
+    const r = Math.abs(rng.normal(0.20, 0.11));
+    const a = rng.uni(0, 2 * Math.PI);
+    const col = pick(rng, PAL.fountain, null);
+    put(r * Math.cos(a), r * Math.sin(a), rng.normal(0.40, 0.18),
+        col[0], col[1], col[2], rng.uni(0.055, 0.11), 7);
+  }
+  put(0, 0, 0.35, 1.12, 0.68, 0.26, 1.45, 6);
+  put(0, 0, 0.39, 2.4, 1.55, 0.72, 0.52, 6);
+
+  // ---- 6. 主体丝带 -----------------------------------------------------------
+  for (let i = 0; i < COUNTS[5]; i++) {
+    const t = samplers.full(rng.next());
+    const { r: r0, a, z: z0 } = helixPath(t);
+    const w = ribbonWidth(t);
+    const across = rng.uni(-1, 1);
+    const meridian = across * w;
+    let r = r0 + meridian * helixSlope(t) + rng.normal(0, 0.040 * Math.sqrt(1 - t) + 0.002);
+    let z = z0 + meridian + rng.normal(0, 0.021 * Math.sqrt(1 - t) + 0.001);
+    let col = pick(rng, PAL.silk, [0.32, 0.30, 0.18, 0.20]);
+    const edgeFade = 0.18 + 0.82 * Math.pow(Math.max(1 - across * across, 0), 0.7);
+    let sf = Math.min(Math.max(t / 0.12, 0), 1);
+    sf = 0.40 + 0.60 * sf * sf * (3 - 2 * sf);
+    const f = edgeFade * sf;
+    col = crownTint([col[0] * f, col[1] * f, col[2] * f], t);
+    put(r * Math.cos(a), r * Math.sin(a), z, col[0], col[1], col[2], rng.uni(0.055, 0.108), 1);
+  }
+
+  // ---- 7. 细丝 --------------------------------------------------------------
+  for (let i = 0; i < COUNTS[6]; i++) {
+    const t = samplers.full(rng.next());
+    const { r: r0, a, z: z0 } = helixPath(t);
+    const w = ribbonWidth(t);
+    const opts = [-0.75, -0.28, 0.33, 0.78];
+    const across = opts[Math.floor(rng.next() * 4)] + rng.normal(0, 0.11);
+    let r = r0 - across * w * 0.38 + rng.normal(0, 0.022 * Math.sqrt(1 - t) + 0.001);
+    const z = z0 + across * w + rng.normal(0, 0.017 * Math.sqrt(1 - t) + 0.001);
+    let col = pick(rng, PAL.thread, null);
+    let sf = Math.min(Math.max(t / 0.12, 0), 1);
+    sf = 0.40 + 0.60 * sf * sf * (3 - 2 * sf);
+    col = crownTint([col[0] * sf, col[1] * sf, col[2] * sf], t);
+    put(r * Math.cos(a), r * Math.sin(a), z, col[0], col[1], col[2], rng.uni(0.048, 0.092), 2);
+  }
+
+  // ---- 8. 丝带下缘的粉色尘尾 --------------------------------------------------
+  for (let i = 0; i < COUNTS[7]; i++) {
+    const t = samplers.train(rng.next());
+    let { r, a, z } = helixPath(t);
+    const along = rng.beta(1.2, 2.0);
+    const drop = (0.28 + 0.42 * (1 - t)) * along;
+    r += drop * 0.20 + rng.normal(0, 0.12 * Math.sqrt(1 - t));
+    a += rng.normal(0, 0.023);
+    z -= drop + rng.normal(0, 0.10 * Math.sqrt(1 - t));
+    let col = pick(rng, PAL.train, null);
+    const f = rng.uni(0.24, 0.68);
+    put(r * Math.cos(a), r * Math.sin(a), z, col[0] * f, col[1] * f, col[2] * f,
+        rng.uni(0.042, 0.095), 8);
+  }
+
+  // ---- 9. 顶端与星星相接的一小段亮丝 ------------------------------------------
+  for (let i = 0; i < COUNTS[8]; i++) {
+    const t = samplers.crown(rng.next());
+    const { r: r0, a, z: z0 } = helixPath(t, Math.PI);
+    const w = ribbonWidth(t);
+    const z = z0 + rng.uni(-0.50, 0.50) * w;
+    const r = r0 + rng.normal(0, 0.014 * Math.sqrt(1 - t));
+    let col = pick(rng, PAL.crown, null);
+    const fade = Math.min(Math.max((t - 0.81) / 0.075, 0), 1);
+    const f = 0.72 * fade;
+    put(r * Math.cos(a), r * Math.sin(a), z, col[0] * f, col[1] * f, col[2] * f,
+        rng.uni(0.048, 0.087), 2);
+  }
+
+  // ---- 10. 半透明的树体积 ----------------------------------------------------
+  for (let i = 0; i < COUNTS[9]; i++) {
+    const t = rng.beta(1.2, 1.65) * 0.96;
+    const maxr = helixPath(t).r;
+    const a = rng.uni(0, 2 * Math.PI);
+    const r = maxr * Math.sqrt(rng.uni(0.035, 1));
+    let col = pick(rng, PAL.volume, null);
+    const f = rng.uni(0.24, 0.70);
+    put(r * Math.cos(a), r * Math.sin(a), helixPath(t).z,
+        col[0] * f, col[1] * f, col[2] * f, rng.uni(0.040, 0.096), 3);
+  }
+
+  // ---- 11. 珍珠 --------------------------------------------------------------
+  for (let i = 0; i < COUNTS[10]; i++) {
+    const t = rng.beta(1.2, 2.10) * 0.93;
+    const maxr = helixPath(t).r;
+    const a = rng.uni(0, 2 * Math.PI);
+    const r = maxr * Math.sqrt(rng.uni(0.04, 0.96));
+    const col = pick(rng, PAL.pearl, [0.33, 0.31, 0.28, 0.08]);
+    let size = rng.uni(0.16, 0.33);
+    if (rng.next() < 0.055) size = rng.uni(0.34, 0.44);
+    put(r * Math.cos(a), r * Math.sin(a), helixPath(t).z,
+        col[0], col[1], col[2], size, 11, rng.uni(0.15, 0.8));
+  }
+
+  for (let i = 0; i < COUNTS[11]; i++) {
+    const t = rng.beta(1.2, 1.8) * 0.92;
+    const { r: r0, z } = helixPath(t);
+    const r = r0 * rng.uni(0.45, 1.03);
+    const a = rng.uni(0, 2 * Math.PI);
+    const col = pick(rng, PAL.bigPearl, null);
+    put(r * Math.cos(a), r * Math.sin(a), z, col[0], col[1], col[2],
+        rng.uni(0.33, 0.60), 10, rng.uni(0.2, 1.3));
+  }
+
+  for (let i = 0; i < COUNTS[12]; i++) {
+    const r = rng.uni(3.5, 15);
+    const a = rng.uni(0, 2 * Math.PI);
+    const col = pick(rng, PAL.flareGold, [0.45, 0.30, 0.25]);
+    put(r * Math.cos(a), r * Math.sin(a), rng.uni(0.05, 0.18),
+        col[0], col[1], col[2], rng.uni(0.24, 0.48), 10, rng.uni(0.2, 1.2));
+  }
+
+  // ---- 12. 星星 --------------------------------------------------------------
+  put(0, 0, 9.93, 1, 1, 1, 1.62, 9);
+
+  // ---- 13. 远处的雪 / 星尘 ----------------------------------------------------
+  for (let i = 0; i < COUNTS[14]; i++) {
+    const x = rng.uni(-45, 45), y = rng.uni(-45, 45), z = rng.uni(-7, 33);
+    const col = pick(rng, PAL.snowA, [0.43, 0.32, 0.25]);
+    const f = rng.uni(0.40, 1.20);
+    put(x, y, z, col[0] * f, col[1] * f, col[2] * f, rng.uni(0.090, 0.216), 4);
+  }
+  for (let i = 0; i < COUNTS[15]; i++) {
+    const x = rng.uni(-18, 18), y = rng.uni(-18, 18), z = rng.uni(-4, 27);
+    const col = pick(rng, PAL.snowB, [0.42, 0.32, 0.26]);
+    const f = rng.uni(0.62, 1.28);
+    put(x, y, z, col[0] * f, col[1] * f, col[2] * f,
+        rng.uni(0.1125, 0.275), 5, rng.uni(0.45, 1.15));
+  }
+  for (let i = 0; i < COUNTS[16]; i++) {
+    const x = rng.uni(-16, 16), y = rng.uni(-10, 12), z = rng.uni(-3, 20);
+    const col = pick(rng, PAL.flake, [0.42, 0.32, 0.26]);
+    put(x, y, z, col[0], col[1], col[2], rng.uni(0.50, 1.12), 12, rng.uni(0.35, 0.85));
+  }
+
+  // ---- 14. 地面中景颗粒 -------------------------------------------------------
+  for (let i = 0; i < COUNTS[17]; i++) {
+    const r = Math.sqrt(extra.uni(3.8 * 3.8, 16.5 * 16.5));
+    const a = extra.uni(0, 2 * Math.PI);
+    const col = pick(extra, PAL.grainMid, [0.44, 0.30, 0.26]);
+    const f = extra.uni(0.65, 1.10);
+    put(r * Math.cos(a), r * Math.sin(a), extra.uni(0.025, 0.10),
+        col[0] * f, col[1] * f, col[2] * f, extra.uni(0.105, 0.220), 13);
+  }
+  for (let i = 0; i < COUNTS[18]; i++) {
+    const r = Math.sqrt(extra.uni(3.2 * 3.2, 16.6 * 16.6));
+    const a = extra.uni(0, 2 * Math.PI);
+    const col = pick(extra, PAL.fillOuter, [0.44, 0.30, 0.26]);
+    const f = extra.uni(0.20, 0.58);
+    put(r * Math.cos(a), r * Math.sin(a), extra.normal(0.025, 0.04),
+        col[0] * f, col[1] * f, col[2] * f, extra.uni(0.055, 0.110), 0);
+  }
+  for (let i = 0; i < COUNTS[19]; i++) {
+    const x = extra.uni(-45, 45), y = extra.uni(-45, 45), z = extra.uni(-7, 33);
+    const col = pick(extra, PAL.starsX, [0.43, 0.32, 0.25]);
+    const f = extra.uni(0.45, 1.20);
+    put(x, y, z, col[0] * f, col[1] * f, col[2] * f, extra.uni(0.090, 0.216), 4);
+  }
+  for (let i = 0; i < COUNTS[20]; i++) {
+    const x = extra.uni(-18, 18), y = extra.uni(-18, 18), z = extra.uni(-4, 27);
+    const col = pick(extra, PAL.snowBX, [0.42, 0.32, 0.26]);
+    const f = extra.uni(0.62, 1.28);
+    put(x, y, z, col[0] * f, col[1] * f, col[2] * f,
+        extra.uni(0.1125, 0.275), 5, extra.uni(0.45, 1.15));
+  }
+  for (let i = 0; i < COUNTS[21]; i++) {
+    const r = Math.sqrt(extra.uni(7.0 * 7.0, 22.0 * 22.0));
+    const a = extra.uni(0, 2 * Math.PI);
+    const z = extra.exponential(1.0) + 0.08;
+    const edge = Math.min(Math.max((r - 10.0) / 13.0, 0), 1);
+    const fade = (1 - edge * edge * (3 - 2 * edge)) * Math.exp(-z * 0.13);
+    const col = pick(extra, PAL.haze, [0.45, 0.30, 0.25]);
+    const f = fade * extra.uni(0.30, 0.72);
+    put(r * Math.cos(a), r * Math.sin(a), z,
+        col[0] * f, col[1] * f, col[2] * f, extra.uni(0.085, 0.205), 14, extra.uni(0.20, 0.65));
+  }
+
+  // ---- 15. 地面渐隐 + 外圈扩散（对应 build_scene 的收尾处理） -------------------
+  for (let i = 0; i < TOTAL; i++) {
+    const o = i * 10;
+    const kind = Math.round(data[o + 8]);
+    const z = data[o + 2];
+    const ground = (kind === 0) || (kind === 13) || (((kind === 7) || (kind === 10)) && z < 0.25);
+    if (!ground) continue;
+    const x = data[o], y = data[o + 1];
+    const radius = Math.hypot(x, y);
+    const e = Math.min(Math.max((radius - 10.5) / 6.5, 0), 1);
+    const fade = 1 - e * e * (3 - 2 * e);
+    data[o + 3] *= fade; data[o + 4] *= fade; data[o + 5] *= fade;
+    const spread = 0.10 * Math.pow(Math.max(radius - 10.0, 0), 2);
+    const k = 1 + spread / Math.max(radius, 1e-4);
+    data[o] *= k; data[o + 1] *= k;
+  }
+
+  if (ptr !== TOTAL * 10) throw new Error('粒子缓冲长度不匹配：' + ptr + ' / ' + TOTAL * 10);
+  return data;
+}
+
+// ============================================================================
+//  丝带网格（build_silk_ribbon）
+// ============================================================================
+function buildSilkRibbon(samples = 1800) {
+  const verts = new Float32Array(samples * 2 * 2 * 8);
+  const indices = new Uint32Array(samples * 2 * 6 - 6 * 2 + 0);
+  let vp = 0, ip = 0, offset = 0;
+
+  for (let track = 0; track < 2; track++) {
+    for (let i = 0; i < samples; i++) {
+      const t = i / (samples - 1);
+      const phase = 0.018 * track * (1 - t);
+      const { r, a, z } = helixPath(t, phase);
+      const width = ribbonWidth(t) * (track === 0 ? 1.0 : 0.65);
+      const slope = helixSlope(t);
+      let col = track === 0 ? [1.05, 0.55, 0.79] : [0.65, 0.47, 0.66];
+      col = crownTint(col, t);
+      for (let side = 0; side < 2; side++) {
+        const sign = side === 0 ? -1 : 1;
+        const rr = r + sign * width * slope;
+        verts[vp++] = rr * Math.cos(a);
+        verts[vp++] = rr * Math.sin(a);
+        verts[vp++] = z + sign * width;
+        verts[vp++] = col[0];
+        verts[vp++] = col[1];
+        verts[vp++] = col[2];
+        verts[vp++] = sign;
+        verts[vp++] = t;
+      }
+    }
+    for (let i = 0; i < samples - 1; i++) {
+      const k = i * 2;
+      indices[ip++] = offset + k;     indices[ip++] = offset + k + 1; indices[ip++] = offset + k + 2;
+      indices[ip++] = offset + k + 2; indices[ip++] = offset + k + 1; indices[ip++] = offset + k + 3;
+    }
+    offset += samples * 2;
+  }
+  return { verts, indices };
+}
+
+// ============================================================================
+//  矩阵
+// ============================================================================
+function mat4Multiply(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      out[c * 4 + r] = s;
+    }
+  }
+  return out;
+}
+
+function cameraMVP(aspect, distance, yaw, pitch, targetZ = 4.1) {
+  const eye = [
+    distance * Math.cos(pitch) * Math.cos(yaw),
+    distance * Math.cos(pitch) * Math.sin(yaw),
+    targetZ + distance * Math.sin(pitch)
+  ];
+  const fwd = [-eye[0], -eye[1], targetZ - eye[2]];
+  const fl = Math.hypot(fwd[0], fwd[1], fwd[2]);
+  fwd[0] /= fl; fwd[1] /= fl; fwd[2] /= fl;
+  // right = forward × up(0,0,1)
+  let right = [fwd[1] * 1 - fwd[2] * 0, fwd[2] * 0 - fwd[0] * 1, 0];
+  right = [fwd[1], -fwd[0], 0];
+  const rl = Math.hypot(right[0], right[1], right[2]) || 1;
+  right = [right[0] / rl, right[1] / rl, right[2] / rl];
+  // up = right × forward
+  const up = [
+    right[1] * fwd[2] - right[2] * fwd[1],
+    right[2] * fwd[0] - right[0] * fwd[2],
+    right[0] * fwd[1] - right[1] * fwd[0]
+  ];
+
+  const view = new Float32Array(16);
+  view[0] = right[0]; view[4] = right[1]; view[8] = right[2];
+  view[1] = up[0];    view[5] = up[1];    view[9] = up[2];
+  view[2] = -fwd[0];  view[6] = -fwd[1];  view[10] = -fwd[2];
+  view[12] = -(right[0] * eye[0] + right[1] * eye[1] + right[2] * eye[2]);
+  view[13] = -(up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2]);
+  view[14] = fwd[0] * eye[0] + fwd[1] * eye[1] + fwd[2] * eye[2];
+  view[15] = 1;
+
+  const fov = 47 * Math.PI / 180, near = 0.1, far = 180;
+  const scale = 1 / Math.tan(fov / 2);
+  const proj = new Float32Array(16);
+  proj[0] = scale / aspect;
+  proj[5] = scale;
+  proj[10] = (far + near) / (near - far);
+  proj[14] = 2 * near * far / (near - far);
+  proj[11] = -1;
+
+  return mat4Multiply(proj, view);
+}
+
+// ============================================================================
+//  GLSL（WebGL2 / GLSL ES 3.00）
+// ============================================================================
+const VS_PARTICLE = `#version 300 es
+precision highp float;
+uniform mat4 u_mvp;
+uniform float u_time;
+uniform float u_pixel_scale;
+in vec3 in_pos;
+in vec3 in_color;
+in float in_size;
+in float in_phase;
+in float in_kind;
+in float in_speed;
+out vec3 v_color;
+out float v_phase;
+out float v_speed;
+flat out int v_kind;
+
+void main() {
+    int kind = int(in_kind + 0.5);
+    vec3 p = in_pos;
+    if (kind == 5 || kind == 12) {
+        p.z = mod(in_pos.z - u_time * in_speed + 38.0, 29.0) - 4.0;
+        p.x += sin(u_time * 0.39 + in_phase) * 0.85;
+        p.y += cos(u_time * 0.28 + in_phase * 0.81) * 0.48;
+    } else if (kind == 1 || kind == 2 || kind == 3 || kind == 7 || kind == 8 || kind == 10 || kind == 11) {
+        float a = u_time * ((p.z < 0.40) ? 0.014 : 0.065);
+        p.xy = mat2(cos(a), -sin(a), sin(a), cos(a)) * p.xy;
+        float taper = clamp((9.50 - p.z) / 2.5, 0.0, 1.0);
+        p.xy += 0.012 * taper * vec2(sin(u_time * 1.2 + in_phase), cos(u_time * 1.1 + in_phase));
+    } else if (kind == 0 || kind == 13 || kind == 14) {
+        float a = u_time * 0.014;
+        p.xy = mat2(cos(a), -sin(a), sin(a), cos(a)) * p.xy;
+        if (kind == 14) {
+            p.z += 0.13 * sin(u_time * in_speed + in_phase);
+            p.xy += 0.18 * vec2(sin(u_time * 0.19 + in_phase), cos(u_time * 0.17 + in_phase));
+        }
+    }
+    vec4 clip = u_mvp * vec4(p, 1.0);
+    gl_Position = clip;
+    float sz = in_size * u_pixel_scale / max(clip.w, 0.1);
+    if (kind == 6) sz *= 1.0 + 0.11 * sin(u_time * 3.4 + in_phase);
+    if (kind == 0) sz *= 1.36;
+    if (kind == 13) sz *= 1.15;
+    if (kind == 1) sz *= 1.12;
+    if (kind == 5) sz *= 1.25;
+    if (kind == 9) sz *= 1.6;
+    float max_size = (kind == 9) ? 153.6 : ((kind == 6) ? 96.0 : ((kind == 12) ? 52.0 : ((kind == 5) ? 16.0 : ((kind == 13) ? 10.0 : ((kind == 11 || kind == 10) ? 24.0 : ((kind == 4 || kind == 7) ? 9.0 : 12.0))))));
+    gl_PointSize = clamp(sz, 1.5, max_size);
+    v_color = in_color;
+    float axis_w = (u_mvp * vec4(0.0, 0.0, p.z, 1.0)).w;
+    float facing = clamp((axis_w - clip.w) / max(length(p.xy), 0.05), -1.0, 1.0);
+    if (kind == 1 || kind == 2 || kind == 8) {
+        v_color *= 0.48 + 0.52 * smoothstep(-0.65, 0.65, facing);
+    } else if (kind == 3 || kind == 11) {
+        v_color *= 0.78 + 0.22 * smoothstep(-0.65, 0.65, facing);
+    }
+    v_phase = in_phase;
+    v_speed = in_speed;
+    v_kind = kind;
+}`;
+
+const FS_PARTICLE = `#version 300 es
+precision highp float;
+uniform float u_time;
+uniform float u_density_normalizer;
+in vec3 v_color;
+in float v_phase;
+in float v_speed;
+flat in int v_kind;
+out vec4 frag;
+
+float star5_sdf(vec2 p) {
+    vec2 v[10];
+    v[0] = vec2(0.0, 1.0);
+    v[1] = vec2(0.27038122, 0.37214782);
+    v[2] = vec2(0.95105652, 0.30901699);
+    v[3] = vec2(0.43748599, -0.14214782);
+    v[4] = vec2(0.58778525, -0.80901699);
+    v[5] = vec2(0.0, -0.46);
+    v[6] = vec2(-0.58778525, -0.80901699);
+    v[7] = vec2(-0.43748599, -0.14214782);
+    v[8] = vec2(-0.95105652, 0.30901699);
+    v[9] = vec2(-0.27038122, 0.37214782);
+    p /= 0.83;
+    float d2 = 100.0;
+    bool inside = false;
+    for (int i = 0; i < 10; ++i) {
+        vec2 a = v[i];
+        vec2 b = v[(i + 1) % 10];
+        vec2 e = b - a;
+        vec2 w = p - a;
+        vec2 nearest = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d2 = min(d2, dot(nearest, nearest));
+        if ((a.y > p.y) != (b.y > p.y)) {
+            float crossing_x = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if (p.x < crossing_x) inside = !inside;
+        }
+    }
+    return 0.83 * sqrt(d2) * (inside ? -1.0 : 1.0);
+}
+
+vec3 star5_emission(vec2 point_coord, float time) {
+    vec2 p = vec2(point_coord.x, -point_coord.y) * 1.6;
+    float sd = star5_sdf(p) - 0.006;
+    float aa = max(fwidth(sd), 0.006);
+    float coverage = 1.0 - smoothstep(-aa, aa, sd);
+    float center = exp(-dot(p, p) * 6.0);
+    vec3 champagne = vec3(3.55, 2.26, 0.75);
+    vec3 warm_white = vec3(9.5, 8.6, 6.8);
+    vec3 body = mix(champagne, warm_white, center) * coverage;
+    float halo = exp(-max(sd, 0.0) * 7.0) * (1.0 - coverage) * 0.32;
+    vec3 glow = vec3(1.25, 0.88, 0.42) * halo;
+    glow += vec3(1.0, 0.87, 0.55) * 0.12 * exp(-dot(p, p) * 3.0) * (1.0 - coverage);
+    glow *= 1.0 - smoothstep(1.30, 1.60, length(p));
+    float pulse = 0.96 + 0.04 * sin(time * 1.7);
+    return (body + glow) * pulse;
+}
+
+void main() {
+    vec2 p = gl_PointCoord * 2.0 - 1.0;
+    float rr = dot(p, p);
+    if (v_kind == 9) {
+        frag = vec4(star5_emission(p, u_time), 1.0);
+        return;
+    }
+    if (rr > 1.0) discard;
+    float glow = 0.0;
+    if (v_kind == 0) {
+        glow = 0.68 * exp(-rr * 15.0) + 0.012 * exp(-rr * 3.0);
+    } else if (v_kind == 1) {
+        glow = 0.90 * exp(-rr * 14.0) + 0.035 * exp(-rr * 3.0);
+    } else if (v_kind == 2) {
+        glow = 1.10 * exp(-rr * 18.0) + 0.020 * exp(-rr * 3.0);
+    } else if (v_kind == 3) {
+        glow = 0.85 * exp(-rr * 13.0) + 0.020 * exp(-rr * 2.5);
+    } else if (v_kind == 4) {
+        glow = 0.90 * exp(-rr * 12.0) + 0.018 * exp(-rr * 3.0);
+    } else if (v_kind == 5) {
+        float a = v_phase * 1.9;
+        vec2 q = mat2(cos(a), -sin(a), sin(a), cos(a)) * p;
+        float diamond = 1.0 - smoothstep(0.32, 0.63, abs(q.x) + 0.80 * abs(q.y));
+        float shape = fract(v_phase * 3.34) > 0.82 ? diamond : exp(-rr * 9.0);
+        glow = 0.60 * exp(-rr * 10.0) + 0.18 * shape;
+    } else if (v_kind == 6) {
+        glow = 0.95 * exp(-rr * 7.0) + 0.025 * exp(-rr * 2.0);
+    } else if (v_kind == 7) {
+        float cross = exp(-abs(p.x) * 24.0) * exp(-abs(p.y) * 2.8)
+                    + exp(-abs(p.y) * 24.0) * exp(-abs(p.x) * 2.8);
+        glow = 1.15 * exp(-rr * 25.0) + 0.075 * cross;
+    } else if (v_kind == 8) {
+        glow = 0.70 * exp(-rr * 12.0) + 0.045 * exp(-rr * 2.8);
+    } else if (v_kind == 10) {
+        float rays = exp(-abs(p.x) * 30.0) * exp(-abs(p.y) * 2.4)
+                   + exp(-abs(p.y) * 30.0) * exp(-abs(p.x) * 2.4);
+        glow = 0.90 * exp(-rr * 35.0) + 0.20 * rays;
+    } else if (v_kind == 11) {
+        glow = 0.95 * exp(-rr * 9.0) + 0.07 * exp(-rr * 2.7);
+    } else if (v_kind == 12) {
+        glow = 0.25 * (1.0 - smoothstep(0.55, 1.0, sqrt(rr))) + 0.18 * exp(-rr * 3.0);
+    } else if (v_kind == 13) {
+        glow = 0.95 * exp(-rr * 12.0) + 0.012 * exp(-rr * 2.5);
+    } else if (v_kind == 14) {
+        glow = 0.90 * exp(-rr * 12.0) + 0.015 * exp(-rr * 3.0);
+    }
+    float pulse = 0.84 + 0.16 * sin(u_time * (1.5 + v_speed) + v_phase * 7.2);
+    if (v_kind == 4) {
+        pulse = 0.70 + 0.30 * pow(0.5 + 0.5 * sin(u_time * 2.3 + v_phase * 6.8), 3.0);
+    } else if (v_kind == 10) {
+        pulse = 0.35 + 0.65 * pow(0.5 + 0.5 * sin(u_time * (1.4 + v_speed) + v_phase), 5.0);
+    } else if (v_kind == 11) {
+        pulse = 0.80 + 0.20 * sin(u_time * (1.1 + v_speed) + v_phase);
+    } else if (v_kind == 6 || v_kind == 12) {
+        pulse = 0.95 + 0.05 * sin(u_time * 1.3 + v_phase);
+    }
+    float gain = 0.46;
+    if      (v_kind == 1) gain = 0.31;
+    else if (v_kind == 2) gain = 0.36;
+    else if (v_kind == 3) gain = 0.40;
+    else if (v_kind == 4) gain = 1.05;
+    else if (v_kind == 5) gain = 0.58;
+    else if (v_kind == 6) gain = 0.75;
+    else if (v_kind == 7) gain = 0.85;
+    else if (v_kind == 8) gain = 0.30;
+    else if (v_kind == 10) gain = 1.10;
+    else if (v_kind == 11) gain = 0.78;
+    else if (v_kind == 12) gain = 0.45;
+    else if (v_kind == 13) gain = 0.70;
+    else if (v_kind == 14) gain = 0.75;
+    vec3 emission = v_color * glow;
+    if (v_kind == 11) {
+        emission += vec3(1.0, 0.94, 0.95) * 0.50 * exp(-rr * 40.0);
+    }
+    float normalization = v_kind == 6 ? 1.0 : u_density_normalizer;
+    frag = vec4(emission * pulse * gain * normalization, 1.0);
+}`;
+
+const VS_RIBBON = `#version 300 es
+precision highp float;
+uniform mat4 u_mvp;
+uniform float u_time;
+in vec3 in_pos;
+in vec3 in_color;
+in float in_edge;
+in float in_progress;
+out vec3 v_color;
+out float v_edge, v_progress;
+void main() {
+    vec3 p = in_pos;
+    float a = u_time * 0.065;
+    p.xy = mat2(cos(a), -sin(a), sin(a), cos(a)) * p.xy;
+    vec4 clip = u_mvp * vec4(p, 1.0);
+    gl_Position = clip;
+    v_edge = in_edge;
+    float axis_w = (u_mvp * vec4(0.0, 0.0, p.z, 1.0)).w;
+    float facing = clamp((axis_w - clip.w) / max(length(p.xy), 0.05), -1.0, 1.0);
+    v_color = in_color * (0.48 + 0.52 * smoothstep(-0.65, 0.65, facing));
+    v_progress = in_progress;
+}`;
+
+const FS_RIBBON = `#version 300 es
+precision highp float;
+uniform float u_time;
+in vec3 v_color;
+in float v_edge, v_progress;
+out vec4 frag;
+void main() {
+    float center = pow(max(0.0, 1.0 - abs(v_edge)), 0.80);
+    float shimmer = 0.84 + 0.16 * sin(v_progress * 200.0 - u_time * 1.6);
+    float envelope = smoothstep(0.0, 0.018, v_progress) * (1.0 - smoothstep(0.97, 1.0, v_progress));
+    float intensity = 0.075 * center * shimmer * envelope;
+    frag = vec4(v_color * intensity, intensity);
+}`;
+
+const VS_QUAD = `#version 300 es
+precision highp float;
+in vec2 in_position;
+out vec2 v_uv;
+void main() {
+    v_uv = in_position * 0.5 + 0.5;
+    gl_Position = vec4(in_position, 0.0, 1.0);
+}`;
+
+const FS_EXTRACT = `#version 300 es
+precision highp float;
+uniform sampler2D u_scene;
+uniform float u_threshold;
+in vec2 v_uv;
+out vec4 frag;
+void main() {
+    vec3 c = texture(u_scene, v_uv).rgb;
+    frag = vec4(max(c - vec3(u_threshold), vec3(0.0)), 1.0);
+}`;
+
+const FS_BLUR = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec2 u_step;
+in vec2 v_uv;
+out vec4 frag;
+void main() {
+    vec3 c = texture(u_tex, v_uv).rgb * 0.2270270;
+    c += texture(u_tex, v_uv + u_step * 1.3846154).rgb * 0.3162162;
+    c += texture(u_tex, v_uv - u_step * 1.3846154).rgb * 0.3162162;
+    c += texture(u_tex, v_uv + u_step * 3.2307692).rgb * 0.0702703;
+    c += texture(u_tex, v_uv - u_step * 3.2307692).rgb * 0.0702703;
+    frag = vec4(c, 1.0);
+}`;
+
+const FS_COMPOSITE = `#version 300 es
+precision highp float;
+uniform sampler2D u_scene;
+uniform sampler2D u_bloom;
+uniform float u_bloom_strength;
+uniform float u_exposure;
+uniform float u_aspect;
+in vec2 v_uv;
+out vec4 frag;
+void main() {
+    vec3 hdr = texture(u_scene, v_uv).rgb + texture(u_bloom, v_uv).rgb * u_bloom_strength;
+    vec3 color = vec3(1.0) - exp(-max(hdr, vec3(0.0)) * u_exposure);
+    color = pow(color, vec3(1.05));
+    vec2 uv = (v_uv - 0.5) * vec2(u_aspect, 1.0);
+    vec3 sky = vec3(0.006, 0.004, 0.006) + vec3(0.013, 0.007, 0.004) * exp(-dot(uv, uv) * 1.3);
+    vec2 floor_cloud = uv - vec2(0.0, -0.34);
+    float haze = exp(-((floor_cloud.x * floor_cloud.x) / 0.21 + (floor_cloud.y * floor_cloud.y) / 0.045));
+    sky += vec3(0.028, 0.015, 0.007) * haze;
+    vec2 core = uv - vec2(0.0, 0.02);
+    sky += vec3(0.020, 0.010, 0.005) * exp(-dot(core, core) * 5.2);
+    float vig = 1.0 - 0.25 * smoothstep(0.28, 1.32, length(uv));
+    frag = vec4((color + sky) * vig, 1.0);
+}`;
+
+// ============================================================================
+//  WebGL 装配
+// ============================================================================
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', {
+  antialias: false,
+  alpha: false,
+  depth: false,
+  stencil: false,
+  premultipliedAlpha: false,
+  preserveDrawingBuffer: true,
+  powerPreference: 'high-performance'
+});
+
+if (!gl) {
+  fail('这个浏览器没有开启 WebGL2，无法渲染粒子场景。请用 Safari 或 Chrome 打开。');
+  document.getElementById('loader').classList.add('hide');
+  return;
+}
+
+const halfFloatOK = !!gl.getExtension('EXT_color_buffer_float');
+
+function compile(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(sh) + '\n' + src.split('\n').slice(0, 6).join('\n'));
+  }
+  return sh;
+}
+
+function program(vsSrc, fsSrc, bindings) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+  if (bindings) bindings.forEach((name, i) => gl.bindAttribLocation(p, i, name));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const uniforms = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p, i);
+    const name = info.name.replace(/\[0\]$/, '');
+    uniforms[name] = gl.getUniformLocation(p, name);
+  }
+  return { program: p, uniforms };
+}
+
+// ---- 场景数据 ---------------------------------------------------------------
+const loader = document.getElementById('loader');
+
+function nextFrame() { return new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); }
+
+let sceneData, silk, particleProg, ribbonProg, quadProg, extractProg, blurProg, composeProg;
+let particleVAO, ribbonVAO, quadVAO;
+let targets = null;
+
+(async function init() {
+  try {
+    await nextFrame();
+    sceneData = buildScene();
+    silk = buildSilkRibbon();
+    await nextFrame();
+
+    particleProg = program(VS_PARTICLE, FS_PARTICLE);
+    ribbonProg = program(VS_RIBBON, FS_RIBBON);
+    extractProg = program(VS_QUAD, FS_EXTRACT, ['in_position']);
+    blurProg = program(VS_QUAD, FS_BLUR, ['in_position']);
+    composeProg = program(VS_QUAD, FS_COMPOSITE, ['in_position']);
+
+    // 粒子
+    particleVAO = gl.createVertexArray();
+    gl.bindVertexArray(particleVAO);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, sceneData, gl.STATIC_DRAW);
+    const stride = 10 * 4;
+    const attr = (name, size, offset) => {
+      const loc = gl.getAttribLocation(particleProg.program, name);
+      if (loc < 0) return;
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+    };
+    attr('in_pos', 3, 0);
+    attr('in_color', 3, 12);
+    attr('in_size', 1, 24);
+    attr('in_phase', 1, 28);
+    attr('in_kind', 1, 32);
+    attr('in_speed', 1, 36);
+
+    // 丝带
+    ribbonVAO = gl.createVertexArray();
+    gl.bindVertexArray(ribbonVAO);
+    const rvbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, rvbo);
+    gl.bufferData(gl.ARRAY_BUFFER, silk.verts, gl.STATIC_DRAW);
+    const rstride = 8 * 4;
+    const rattr = (name, size, offset) => {
+      const loc = gl.getAttribLocation(ribbonProg.program, name);
+      if (loc < 0) return;
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, rstride, offset);
+    };
+    rattr('in_pos', 3, 0);
+    rattr('in_color', 3, 12);
+    rattr('in_edge', 1, 24);
+    rattr('in_progress', 1, 28);
+    const ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, silk.indices, gl.STATIC_DRAW);
+
+    // 全屏四边形
+    quadVAO = gl.createVertexArray();
+    gl.bindVertexArray(quadVAO);
+    const qvbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, qvbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+
+    resize();
+    document.getElementById('caption').classList.add('on');
+    document.getElementById('hud').classList.add('on');
+    loader.classList.add('hide');
+    requestAnimationFrame(frame);
+  } catch (e) {
+    fail(e.message || String(e));
+    loader.classList.add('hide');
+  }
+})();
+
+// ---- 渲染目标 ---------------------------------------------------------------
+function makeTarget(w, h) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  const internal = halfFloatOK ? gl.RGBA16F : gl.RGBA8;
+  const type = halfFloatOK ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+  gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, type, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { tex, fbo, w, h, ok };
+}
+
+let qualityBloom = halfFloatOK;
+
+function buildTargets(w, h) {
+  const scene = makeTarget(w, h);
+  const bw = Math.max(1, w >> 2), bh = Math.max(1, h >> 2);
+  const a = makeTarget(bw, bh), b = makeTarget(bw, bh);
+  qualityBloom = halfFloatOK && scene.ok && a.ok && b.ok;
+  return { scene, a, b, w, h, bw, bh };
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, MOBILE ? 1.5 : 2);
+  const w = Math.floor(canvas.clientWidth * dpr);
+  const h = Math.floor(canvas.clientHeight * dpr);
+  if (canvas.width === w && canvas.height === h && targets) return;
+  canvas.width = w; canvas.height = h;
+  targets = buildTargets(w, h);
+}
+
+// ---- 相机 / 交互 -------------------------------------------------------------
+let yaw = -Math.PI / 2, pitch = 0.43, distance = 16.4;
+let auto = true, dragging = false, lastX = 0, lastY = 0;
+let exposure = DEFAULT_EXPOSURE, bloomStrength = DEFAULT_BLOOM;
+let elapsed = 0;
+
+canvas.addEventListener('pointerdown', (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointerup', (e) => {
+  dragging = false;
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  yaw -= dx * 0.006;
+  pitch = Math.min(Math.max(pitch + dy * 0.0045, -0.08), 1.12);
+});
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  distance = Math.min(Math.max(distance - (-e.deltaY) * 0.02, 12.0), 34.0);
+}, { passive: false });
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { auto = !auto; e.preventDefault(); }
+  else if (e.key === 'r' || e.key === 'R') { yaw = -Math.PI / 2; pitch = 0.43; distance = 16.4; }
+  else if (e.key === '+' || e.key === '=') exposure = Math.min(1.5, exposure + 0.08);
+  else if (e.key === '-') exposure = Math.max(0.2, exposure - 0.08);
+  else if (e.key === '[') bloomStrength = Math.max(0, bloomStrength - 0.06);
+  else if (e.key === ']') bloomStrength = Math.min(1, bloomStrength + 0.06);
+  else if (e.key === 's' || e.key === 'S') {
+    canvas.toBlob((blob) => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'ChristmasTree_' + new Date().toISOString().replace(/[:.]/g, '-') + '.png';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    }, 'image/png');
+  }
+});
+
+window.addEventListener('resize', () => { resize(); });
+
+// ---- 主循环 ------------------------------------------------------------------
+let lastT = performance.now();
+
+function bindTarget(t) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo);
+  gl.viewport(0, 0, t.w, t.h);
+}
+
+function drawQuad(prog) {
+  gl.useProgram(prog.program);
+  gl.bindVertexArray(quadVAO);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+function frame(now) {
+  const dt = Math.min((now - lastT) / 1000, 0.08);
+  lastT = now;
+  elapsed += dt;
+
+  if (!dragging && auto) yaw += dt * 0.065;
+
+  const w = canvas.width, h = canvas.height;
+  if (w < 16 || h < 16) { requestAnimationFrame(frame); return; }
+
+  const aspect = w / h;
+  const camDistance = distance * Math.min(1.5, Math.max(1, 1.25 / aspect));
+  const mvp = cameraMVP(aspect, camDistance, yaw, pitch);
+  const pixelScale = h * 0.5 / Math.tan(47 * Math.PI / 360) * 1.30;
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, targets.scene.fbo);
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+
+  gl.useProgram(particleProg.program);
+  gl.uniformMatrix4fv(particleProg.uniforms.u_mvp, false, mvp);
+  gl.uniform1f(particleProg.uniforms.u_time, elapsed);
+  gl.uniform1f(particleProg.uniforms.u_pixel_scale, pixelScale);
+  gl.uniform1f(particleProg.uniforms.u_density_normalizer, 1.0 / q);
+  gl.bindVertexArray(particleVAO);
+  gl.drawArrays(gl.POINTS, 0, TOTAL);
+
+  gl.useProgram(ribbonProg.program);
+  gl.uniformMatrix4fv(ribbonProg.uniforms.u_mvp, false, mvp);
+  gl.uniform1f(ribbonProg.uniforms.u_time, elapsed);
+  gl.bindVertexArray(ribbonVAO);
+  gl.drawElements(gl.TRIANGLES, silk.indices.length, gl.UNSIGNED_INT, 0);
+
+  gl.disable(gl.BLEND);
+
+  if (qualityBloom && bloomStrength > 0) {
+    bindTarget(targets.a);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, targets.scene.tex);
+    gl.useProgram(extractProg.program);
+    gl.uniform1i(extractProg.uniforms.u_scene, 0);
+    gl.uniform1f(extractProg.uniforms.u_threshold, BLOOM_THRESHOLD);
+    drawQuad(extractProg);
+
+    gl.useProgram(blurProg.program);
+    gl.uniform1i(blurProg.uniforms.u_tex, 0);
+    bindTarget(targets.b);
+    gl.bindTexture(gl.TEXTURE_2D, targets.a.tex);
+    gl.uniform2f(blurProg.uniforms.u_step, 1 / targets.bw, 0);
+    drawQuad(blurProg);
+
+    bindTarget(targets.a);
+    gl.bindTexture(gl.TEXTURE_2D, targets.b.tex);
+    gl.useProgram(blurProg.program);
+    gl.uniform1i(blurProg.uniforms.u_tex, 0);
+    gl.uniform2f(blurProg.uniforms.u_step, 0, 1 / targets.bh);
+    drawQuad(blurProg);
+  }
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, w, h);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(composeProg.program);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, targets.scene.tex);
+  gl.uniform1i(composeProg.uniforms.u_scene, 0);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, qualityBloom ? targets.a.tex : targets.scene.tex);
+  gl.uniform1i(composeProg.uniforms.u_bloom, 1);
+  gl.uniform1f(composeProg.uniforms.u_bloom_strength, qualityBloom ? bloomStrength : 0);
+  gl.uniform1f(composeProg.uniforms.u_exposure, exposure);
+  gl.uniform1f(composeProg.uniforms.u_aspect, w / h);
+  drawQuad(composeProg);
+
+  requestAnimationFrame(frame);
+}
+
+})();
+</script>
+</body>
+</html>
